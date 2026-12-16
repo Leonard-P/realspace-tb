@@ -9,6 +9,7 @@ A configuration has these sections (all optional except `time.total_time`; see D
     [state]         initial grand-canonical state (Fermi level, inverse temperature)
     [time]          time step, total time, relaxation time
     [[fields]]      any number of field components; they are superimposed
+    [magnetic_field] optional time-dependent B(t) (instead of the constant system.B0)
     [[observables]] what to measure and when
     [output]        what to save
     [sweep]         parameters to vary: one run per combination
@@ -73,6 +74,7 @@ DEFAULTS: dict[str, Any] = {
         "tau": INF,              # relaxation time towards the initial state (inf = none)
     },
     "fields": [],
+    "magnetic_field": None,      # optional table: time-dependent B(t), see MAGNETIC_TYPES
     "observables": [{"name": "vorticity"}, {"name": "bond_current"}],
     "output": {
         "save_equilibrium": True,  # observables evaluated on the initial state (to subtract)
@@ -111,7 +113,26 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
     },
 }
 
-OBSERVABLE_KEYS = {"name": None, "stride": 1, "start": 0.0, "end": INF}
+# time-dependent, spatially homogeneous B(t) along z (atomic units); replaces system.B0
+MAGNETIC_TYPES: dict[str, dict[str, Any]] = {
+    "constant": {  # B(t) = B0 (the same as system.B0)
+        "params": ["B0"],
+        "required": ["B0"],
+        "defaults": {},
+    },
+    "ramped": {  # sin^2 switch from B_initial to B_final over [t_start, t_start + T_ramp]
+        "params": ["B_initial", "B_final", "T_ramp", "t_start"],
+        "required": ["B_initial", "B_final", "T_ramp"],
+        "defaults": {"t_start": 0.0},
+    },
+    "oscillating": {  # B_dc + B_ac g(t) sin(omega t + phase), g: sin^2 switch-on over T_ramp
+        "params": ["B_dc", "B_ac", "omega", "T_ramp", "phase"],
+        "required": ["B_ac", "omega"],
+        "defaults": {"B_dc": 0.0, "T_ramp": 0.0, "phase": 0.0},
+    },
+}
+
+OBSERVABLE_KEYS = {"name": None, "stride": 1, "interval": None, "start": 0.0, "end": INF}
 
 
 class ConfigError(ValueError):
@@ -162,6 +183,7 @@ def _with_defaults(raw: dict) -> dict:
             raise ConfigError(f"'{key}' must be a list: in TOML write [[{key}]] (double brackets), "
                               f"one block per entry; [{key}] (single brackets) defines a single table")
     cfg["fields"] = [_field_with_defaults(f, i) for i, f in enumerate(cfg["fields"])]
+    cfg["magnetic_field"] = _magnetic_with_defaults(cfg["magnetic_field"])
     cfg["observables"] = [_observable_with_defaults(o, i) for i, o in enumerate(cfg["observables"])]
     return cfg
 
@@ -195,6 +217,23 @@ def _field_with_defaults(field: dict, i: int) -> dict:
     return {"type": ftype, **spec["defaults"], **field}
 
 
+def _magnetic_with_defaults(mf: dict | None) -> dict | None:
+    if mf is None:
+        return None
+    if isinstance(mf, list):
+        raise ConfigError("[magnetic_field] is a single table: write [magnetic_field] (single brackets)")
+    if not isinstance(mf, dict):
+        raise ConfigError("[magnetic_field] must be a table/dict")
+    mtype = mf.get("type")
+    if mtype not in MAGNETIC_TYPES:
+        raise ConfigError(f"magnetic_field: unknown type {mtype!r}; available: {sorted(MAGNETIC_TYPES)}")
+    spec = MAGNETIC_TYPES[mtype]
+    bad = set(mf) - set(spec["params"]) - {"type"}
+    if bad:
+        raise ConfigError(f"magnetic_field ({mtype}): unknown key(s) {sorted(bad)}; allowed: {sorted(spec['params'])}")
+    return {"type": mtype, **spec["defaults"], **mf}
+
+
 def _observable_with_defaults(obs: dict | str, i: int) -> dict:
     if isinstance(obs, str):
         obs = {"name": obs}
@@ -203,6 +242,9 @@ def _observable_with_defaults(obs: dict | str, i: int) -> dict:
         raise ConfigError(f"observables[{i}]: unknown key(s) {sorted(bad)}; allowed: {sorted(OBSERVABLE_KEYS)}")
     if "name" not in obs:
         raise ConfigError(f"observables[{i}] needs a 'name'")
+    if "stride" in obs and obs.get("interval") is not None:
+        raise ConfigError(f"observables[{i}] ({obs['name']}): give either 'stride' (steps) or "
+                          f"'interval' (time between measurements), not both")
     return {**OBSERVABLE_KEYS, **obs}
 
 
@@ -242,7 +284,9 @@ def expand(cfg: dict) -> list[dict]:
                 set_by_path(run, path, value)
                 swept[path] = value
         run["fields"] = [_field_with_defaults(f, i) for i, f in enumerate(run["fields"])]
+        run["magnetic_field"] = _magnetic_with_defaults(run["magnetic_field"])
         _normalize_infinities(run)
+        _apply_intervals(run)
         validate(run)
         run["_swept"] = swept
         runs.append(run)
@@ -256,6 +300,8 @@ def config_hash(run: dict) -> str:
     """Short hash of everything that determines the physics/numerics of a run."""
     relevant = {k: v for k, v in run.items() if not k.startswith("_") and k not in ("output_dir", "output", "sweep")}
     relevant["method"] = {k: v for k, v in relevant["method"].items() if k != "n_workers"}
+    if relevant.get("magnetic_field") is None:     # keep the hashes of runs made before this option
+        relevant.pop("magnetic_field", None)
     blob = json.dumps(relevant, sort_keys=True, default=str)
     return hashlib.sha1(blob.encode()).hexdigest()[:8]
 
@@ -273,6 +319,23 @@ def _normalize_infinities(run: dict) -> None:
     for obs in run["observables"]:
         if isinstance(obs["end"], str) and obs["end"].strip().lower() in _INF_STRINGS:
             obs["end"] = INF
+
+
+def _apply_intervals(run: dict) -> None:
+    """observables[i].interval (a.u. of time) -> stride = interval / dt, which must be a whole number.
+
+    With 'interval', the measurement times stay the same when time.dt is changed or swept."""
+    dt = run["time"]["dt"]
+    for obs in run["observables"]:
+        interval = obs.get("interval")
+        if interval is None:
+            continue
+        ratio = float(interval) / float(dt)
+        stride = round(ratio)
+        if stride < 1 or abs(ratio - stride) > 1e-9 * max(1.0, ratio):
+            raise ConfigError(f"observable {obs['name']!r}: interval {interval} is not a whole multiple "
+                              f"of time.dt = {dt} (interval/dt = {ratio:.6g})")
+        obs["stride"] = int(stride)
 
 
 def _check_type(value, kinds, where: str) -> None:
@@ -339,10 +402,26 @@ def validate(run: dict) -> None:
         pbc = resolved_pbc(s)
         if sum(pbc) != 1:
             raise ConfigError("k-space mode needs a geometry periodic along exactly one axis")
+    mf = run["magnetic_field"]
+    if mf is not None:
+        missing = [p for p in MAGNETIC_TYPES[mf["type"]]["required"] if p not in mf]
+        if missing:
+            raise ConfigError(f"magnetic_field ({mf['type']}): missing {missing}")
+        for key in MAGNETIC_TYPES[mf["type"]]["params"]:
+            _check_type(mf[key], (float,), f"magnetic_field.{key}")
+        if s["B0"] != 0:
+            raise ConfigError("give the magnetic field either as system.B0 (constant) or as "
+                              "[magnetic_field], not both")
+        if mf["type"] == "ramped" and mf["T_ramp"] <= 0:
+            raise ConfigError("magnetic_field.T_ramp must be positive for type 'ramped'")
+        if mf["type"] == "oscillating" and mf["T_ramp"] < 0:
+            raise ConfigError("magnetic_field.T_ramp must not be negative")
+        if all(resolved_pbc(s)):
+            raise ConfigError("a magnetic field needs an open boundary in at least one direction")
     if s["gauge"] == "length":
         if len(run["fields"]) != 1 or run["fields"][0]["type"] == "elliptical_pulse":
             raise ConfigError("gauge = 'length' supports exactly one (linearly polarized) field")
-        if s["B0"] != 0:
+        if s["B0"] != 0 or mf is not None:
             raise ConfigError("gauge = 'length' does not support a magnetic field; use 'velocity'")
     elif s["gauge"] != "velocity":
         raise ConfigError("system.gauge must be 'velocity' or 'length'")

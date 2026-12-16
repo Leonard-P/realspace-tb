@@ -5,6 +5,7 @@ Command line:  python -m realspace_tb.workflow <command> CONFIG [options]
     list   CONFIG                      index, run id, swept parameters, done or not
     run    CONFIG [--index I | --all]  run one (default: $SLURM_ARRAY_TASK_ID) or all runs
     estimate CONFIG --cpus N           memory and time per run (for --mem / -t); run it on a compute node
+    convergence RESULTS_DIR [...]      spread over k_shift and change with n_k per observable
     slurm  CONFIG --account A [...]    write a Slurm array script for the sweep (and submit it);
                                        --mem auto / --time auto use the estimate
 """
@@ -12,6 +13,7 @@ Command line:  python -m realspace_tb.workflow <command> CONFIG [options]
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -35,7 +37,7 @@ SLURM_TEMPLATE = """#!/bin/bash
 {qos_line}
 set -eo pipefail
 source "{env_file}"
-srun "$PYTHON" -m realspace_tb.workflow run "{config}" --index "$SLURM_ARRAY_TASK_ID"
+srun --cpus-per-task="$SLURM_CPUS_PER_TASK" "$PYTHON" -m realspace_tb.workflow run "{config}" --index "$SLURM_ARRAY_TASK_ID"
 """
 
 
@@ -103,23 +105,71 @@ def cmd_estimate(args) -> None:
           f"-t {max(est, key=lambda e: e['time_loop_s'])['recommended_time']}  (with --cpus {args.cpus})")
 
 
+def cmd_convergence(args) -> None:
+    from .analysis import check_mesh_identity, convergence_report, plot_convergence
+    rep = convergence_report(args.results_dir, args.observables, t_min=args.t_min, t_max=args.t_max,
+                             subtract_equilibrium=not args.raw)
+    name = next(iter(rep))
+    ident = check_mesh_identity(args.results_dir, name)
+    if ident:
+        print(f"\nconsistency ({name}): mean over m shifts at N vs run at m*N, shift 0:")
+        for n, m, d in ident:
+            print(f"    N={n}, m={m}: max difference {d:.1e}")
+    if args.plot:
+        import matplotlib
+        matplotlib.use("Agg")
+        plot_convergence(rep, args.plot)
+        print(f"\nplot written to {args.plot}")
+
+
+def _ranges(indices: list[int]) -> str:
+    """[0, 1, 2, 3, 8, 9] -> "0-3,8-9" (Slurm array syntax)."""
+    out, start = [], None
+    for k, i in enumerate(indices):
+        if start is None:
+            start = i
+        if k == len(indices) - 1 or indices[k + 1] != i + 1:
+            out.append(f"{start}-{i}" if i > start else f"{i}")
+            start = None
+    return ",".join(out)
+
+
+def _cpus_for(run: dict, args) -> int:
+    """Cores of one run: fixed (--cpus N) or from the k-points per worker (--cpus auto)."""
+    if args.cpus != "auto":
+        return int(args.cpus)
+    if run["method"]["mode"] != "kspace" or run["method"]["gpu"]:
+        return args.min_cpus
+    need = math.ceil(run["method"]["n_k"] / args.k_per_worker)
+    return max(args.min_cpus, min(args.max_cpus, need))
+
+
 def cmd_slurm(args) -> None:
     config = str(Path(args.config).resolve())
     runs = _runs(config)
-    todo = [r["_index"] for r in runs if not is_done(r)]
-    if args.mem == "auto" or args.time == "auto":
-        est = _estimates(runs, args.cpus, quiet=True)
-        if args.mem == "auto":
-            args.mem = f"{max(e['recommended_mem_GB'] for e in est)}G"
-        if args.time == "auto":
-            args.time = max(est, key=lambda e: e["time_loop_s"])["recommended_time"]
-        print(f"estimated: --mem={args.mem}, -t {args.time} (largest run; timing measured on {os.uname().nodename})")
+    done = {r["_index"] for r in runs if is_done(r)}
+
+    # resources per run, then runs with identical resources form one submission
+    per_run = []
+    for r in runs:
+        cpus = _cpus_for(r, args)
+        mem, time_ = args.mem, args.time
+        if mem == "auto" or time_ == "auto":
+            e = _estimates([r], cpus, quiet=True)[0]
+            mem = f"{e['recommended_mem_GB']}G" if mem == "auto" else mem
+            time_ = e["recommended_time"] if time_ == "auto" else time_
+        per_run.append((r["_index"], cpus, mem, time_))
+    groups: dict[tuple, list[int]] = {}
+    for idx, cpus, mem, time_ in per_run:
+        groups.setdefault((cpus, mem, time_), []).append(idx)
+
     name = runs[0]["name"]
     env_file = str(Path(args.env).resolve())
     log_dir = str(Path(args.log_dir).resolve())
+    first = next(iter(groups))
     script = SLURM_TEMPLATE.format(
         config=config, job_name=args.job_name or name, account=args.account, partition=args.partition,
-        cpus=args.cpus, mem=args.mem, time=args.time, last=len(runs) - 1,
+        cpus=first[0], mem=first[1], time=first[2], last=len(runs) - 1,
         throttle=f"%{args.max_parallel}" if args.max_parallel else "",
         log_dir=log_dir, env_file=env_file,
         qos_line=f"#SBATCH -q {args.qos}\n" if args.qos else "",
@@ -127,18 +177,27 @@ def cmd_slurm(args) -> None:
     out = Path(args.script or f"{name}.slurm")
     out.write_text(script)
     Path(log_dir).mkdir(parents=True, exist_ok=True)
-    print(f"wrote {out}: {len(runs)} runs ({len(todo)} not done yet), {args.cpus} cores each")
+    print(f"wrote {out}: {len(runs)} runs ({len(runs) - len(done)} not done yet)")
+
+    throttle = f"%{args.max_parallel}" if args.max_parallel else ""
+    commands = []
+    for (cpus, mem, time_), indices in groups.items():
+        todo = [i for i in indices if i not in done]
+        n_k = sorted({runs[i]["method"]["n_k"] for i in indices})
+        print(f"  runs {_ranges(indices):>12s}: {cpus:3d} cores, --mem={mem}, -t {time_}  (n_k {n_k})"
+              + ("" if todo else "  [all done]"))
+        if todo:
+            commands.append(["sbatch", f"--array={_ranges(todo)}{throttle}", f"--cpus-per-task={cpus}",
+                             f"--mem={mem}", f"--time={time_}", str(out)])
+    if not commands:
+        print("nothing to do: all runs are finished")
+        return
+    print("\nsubmission commands (options on the command line override the #SBATCH lines):")
+    for cmd in commands:
+        print("  " + " ".join(cmd))
     if args.submit:
-        array = ",".join(map(str, todo)) if len(todo) < len(runs) else f"0-{len(runs) - 1}"
-        if not todo:
-            print("nothing to do: all runs are finished")
-            return
-        throttle = f"%{args.max_parallel}" if args.max_parallel else ""
-        cmd = ["sbatch", f"--array={array}{throttle}", str(out)]
-        print(" ".join(cmd))
-        subprocess.run(cmd, check=True)
-    else:
-        print(f"submit with:  sbatch {out}")
+        for cmd in commands:
+            subprocess.run(cmd, check=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -168,12 +227,25 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--details", action="store_true", help="memory per observable")
     sp.set_defaults(func=cmd_estimate)
 
+    sp = sub.add_parser("convergence")
+    sp.add_argument("results_dir", help="<output_dir>/<name> of a sweep over method.n_k and method.k_shift")
+    sp.add_argument("--observables", nargs="*", default=None, help="default: all stored observables")
+    sp.add_argument("--t-min", type=float, default=float("-inf"))
+    sp.add_argument("--t-max", type=float, default=float("inf"))
+    sp.add_argument("--raw", action="store_true", help="do not subtract the equilibrium value")
+    sp.add_argument("--plot", default=None, help="write a log-log convergence plot (png/pdf)")
+    sp.set_defaults(func=cmd_convergence)
+
     sp = sub.add_parser("slurm")
     sp.add_argument("config")
     sp.add_argument("--account", required=True)
     sp.add_argument("--partition", default="normal")
     sp.add_argument("--qos", default=None)
-    sp.add_argument("--cpus", type=int, default=16)
+    sp.add_argument("--cpus", default="16",
+                    help='cores per run, or "auto": n_k / --k-per-worker, between --min-cpus and --max-cpus')
+    sp.add_argument("--k-per-worker", type=int, default=32, help="with --cpus auto: k-points per worker")
+    sp.add_argument("--min-cpus", type=int, default=1)
+    sp.add_argument("--max-cpus", type=int, default=32)
     sp.add_argument("--mem", default="16G", help='e.g. 16G, or "auto" (from the estimate)')
     sp.add_argument("--time", default="04:00:00", help='e.g. 04:00:00, or "auto" (from the estimate)')
     sp.add_argument("--max-parallel", type=int, default=None, help="at most this many tasks at once")

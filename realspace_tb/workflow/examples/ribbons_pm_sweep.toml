@@ -4,6 +4,7 @@ name = "ribbons_pm_sweep"
 output_dir = "/scratch/hpc-prf-metdyn/metdyn09_Aristo/gnr/results"
 
 [system]
+cells = 2                       # plaquette-pair fluxes need >= 2 cells
 ribbon = "armchair"
 width = 17
 t_hop = -0.0992                 # -2.7 eV

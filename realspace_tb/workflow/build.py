@@ -109,6 +109,21 @@ def final_vector_potential(fields: list, t: float) -> np.ndarray:
     return total
 
 
+def build_magnetic_field(run: dict):
+    """system.B0 (a number, constant B) or the [magnetic_field] table (time-dependent B(t))."""
+    mf = run.get("magnetic_field")
+    if mf is None:
+        return run["system"]["B0"]
+    p = {k: v for k, v in mf.items() if k != "type"}
+    if mf["type"] == "constant":
+        return orb.ConstantMagneticField(p["B0"])
+    if mf["type"] == "ramped":
+        return orb.RampedMagneticField(p["B_initial"], p["B_final"], p["T_ramp"], t_start=p["t_start"])
+    if mf["type"] == "oscillating":
+        return orb.OscillatingMagneticField(p["B_dc"], p["B_ac"], p["omega"], T_ramp=p["T_ramp"], phase=p["phase"])
+    raise ConfigError(f"no builder for magnetic_field type {mf['type']!r}")
+
+
 # --------------------------------------------------------------------------- hamiltonian
 def build_hamiltonian(run: dict, geometry, fields: list):
     """Real-space Hamiltonian, and its k-space version if method.mode == 'kspace'."""
@@ -119,7 +134,8 @@ def build_hamiltonian(run: dict, geometry, fields: list):
     if s["gauge"] == "length":
         H_real = orb.LinearFieldHamiltonian(geometry, s["t_hop"], fields[0])
     else:
-        H_real = orb.LinearFieldHamiltonianPeierls(geometry, s["t_hop"], fields, B0=s["B0"], gauge_origin=origin)
+        H_real = orb.LinearFieldHamiltonianPeierls(geometry, s["t_hop"], fields, B0=build_magnetic_field(run),
+                                                   gauge_origin=origin)
     if run["method"]["mode"] == "realspace":
         return H_real, H_real
     m = run["method"]
@@ -155,8 +171,42 @@ def observable_registry() -> dict[str, type]:
     return reg
 
 
+# observables that store the flux between neighbouring plaquettes as one number per plaquette pair
+PLAQUETTE_PAIR_FLUX = {"vort_flux", "vort_flux_mod", "vector_vort_flux", "vector_vort_flux_mod"}
+
+
+def plaquette_pairs_sharing_several_bonds(geometry) -> list[tuple[int, int, int]]:
+    """(P, Q, number of shared bonds) for plaquette pairs that share more than one bond.
+
+    Happens when the cell is too short along a periodic direction (armchair with 2 rows, zigzag with
+    4 columns): a plaquette then meets the SAME neighbour on two sides (once directly, once across the
+    periodic boundary). The plaquette-pair flux observables keep only one bond per pair, so the flux
+    through the other bond is lost and the vorticity balance d(omega)/dt = -div j + source fails."""
+    from collections import defaultdict
+    rows, cols = geometry.plaquettes[0][0], geometry.plaquettes[0][1]
+    owners = defaultdict(list)
+    for p in range(rows.shape[0]):
+        for a, b in zip(rows[p], cols[p]):
+            if a >= 0 and b >= 0:
+                owners[tuple(sorted((int(a), int(b))))].append(p)
+    count = defaultdict(int)
+    for plaqs in owners.values():
+        if len(plaqs) == 2:
+            count[tuple(sorted(plaqs))] += 1
+    return [(p, q, n) for (p, q), n in count.items() if n > 1]
+
+
 def build_observables(run: dict, geometry, H) -> dict[str, Observable]:
     reg = observable_registry()
+    wanted = {spec["name"] for spec in run["observables"]} & PLAQUETTE_PAIR_FLUX
+    if wanted:
+        bad = plaquette_pairs_sharing_several_bonds(geometry)
+        if bad:
+            raise ConfigError(
+                f"{sorted(wanted)}: the unit cell is too short along the periodic direction - {len(bad)} pairs "
+                f"of plaquettes share two bonds (once directly, once across the periodic boundary), and the "
+                f"flux through one of them would be lost (the vorticity balance would fail). "
+                f"Use system.cells = 2 (armchair: 4 rows, zigzag: 8 columns).")
     out = {}
     for spec in run["observables"]:
         name = spec["name"]

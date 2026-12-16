@@ -5,6 +5,7 @@ name = "superposition_delay_scan"
 output_dir = "/scratch/hpc-prf-metdyn/metdyn09_Aristo/gnr/results"
 
 [system]
+cells = 2                       # plaquette-pair fluxes need >= 2 cells
 ribbon = "zigzag"
 width = 10
 B0 = -0.0496

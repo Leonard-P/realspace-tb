@@ -19,6 +19,11 @@ from .homogeneous_field_hamiltonian import (
     DeltaKickFieldAmplitude,
     LightPulseComponent,
     EllipticalPulseFactory,
+    MagneticFieldAmplitude,
+    ConstantMagneticField,
+    RampedMagneticField,
+    OscillatingMagneticField,
+    CustomMagneticField,
 )
 
 from . import observables as observables

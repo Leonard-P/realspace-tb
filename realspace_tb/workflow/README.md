@@ -102,3 +102,34 @@ expected time loop, with recommended `--mem` / `-t` (30 % margin; time + 2 min f
 measured peak. Timing depends on the machine: run `estimate` on a compute node
 (`srun -A ... -p normal -c N -t 00:30:00 --pty bash`) for numbers that match the jobs.
 `slurm ... --mem auto --time auto` uses the largest estimate of the sweep.
+
+## Different core counts per run
+
+`slurm ... --cpus auto --k-per-worker 32 --max-cpus 32` gives every run
+ceil(n_k / 32) cores (between `--min-cpus` and `--max-cpus`). Runs with identical resources
+are submitted together; the command writes one script and prints (or with `--submit` runs) one
+`sbatch --array=... --cpus-per-task=... --mem=... --time=...` per group (command-line options
+override the `#SBATCH` lines). Combine with `--mem auto` / `--time auto`: memory grows with the
+number of workers (~150-200 MB per process).
+
+## Measurement interval in time instead of steps
+
+`[[observables]] interval = 1.0` measures every 1.0 a.u. of time (stride = interval / dt, which must
+be a whole number). Use it when `time.dt` is swept (time-step convergence): the measurement times
+then coincide across runs. `stride` and `interval` are alternatives; give one of them.
+
+## Time-dependent magnetic field
+
+`system.B0` is a constant field. For a field that changes in time, add a `[magnetic_field]` table
+(and leave `system.B0` at 0):
+
+| type | parameters (atomic units) | B(t) |
+|---|---|---|
+| `constant` | `B0` | B0 |
+| `ramped` | `B_initial`, `B_final`, `T_ramp`, `t_start` (0) | sin^2 switch from B_initial to B_final over [t_start, t_start + T_ramp] |
+| `oscillating` | `B_ac`, `omega`, `B_dc` (0), `T_ramp` (0), `phase` (0) | B_dc + B_ac g(t) sin(omega t + phase), g: sin^2 switch-on |
+
+Every key can be swept, e.g. `"magnetic_field.B_final" = [4.25e-5, -4.25e-5]`. The initial thermal
+state uses B(0). A changing B induces the electric field E = -dB/dt (x - x0) e_y (armchair; zigzag:
+x <-> y), which vanishes at the gauge origin, so `gauge_origin` is a physical choice here; keep
+`"center"`. See `examples/magnetic_ramp.toml`. Other profiles: `orb.CustomMagneticField` in Python.
