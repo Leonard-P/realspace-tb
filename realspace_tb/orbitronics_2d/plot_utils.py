@@ -112,8 +112,9 @@ class PlotConfig:
         bfield_block_size: Chunk size used by the Biot-Savart helper.
         bfield_cmap: Colormap name for the Bz raster.
         bfield_alpha: Alpha used when drawing the B-field raster.
-        bfield_vmin: Lower color limit for the B-field raster. Derived from the first frame when `None`.
-        bfield_vmax: Upper color limit for the B-field raster. Derived from the first frame when `None`.
+        bfield_vmin: Lower color limit for the B-field raster. Derived from the first rendered
+            frame when `None` (frame 0 of an animation; the shown frame in `show_simulation_frame`).
+        bfield_vmax: Upper color limit for the B-field raster. Derived like `bfield_vmin` when `None`.
         field_arrow_type: Placement of the electric-field arrow.  ``"vertical"``
             draws it to the left of the lattice; ``"horizontal"`` draws it above.
         field_arrow_label: Optional label placed beside the electric-field arrow.
@@ -547,8 +548,14 @@ def _create_scene(
     vort_source_obs: Any | None = None,
     vort_flow_obs: Any | None = None,
     include_colorbars: bool = True,
+    initial_frame: int = 0,
 ) -> tuple[plt.Figure, plt.Axes, dict[str, Any]]:
-    """Builds the static scene (figure, artists, legend, colorbars) and returns a context dict for updating per-frame."""
+    """Builds the static scene (figure, artists, legend, colorbars) and returns a context dict for updating per-frame.
+
+    ``initial_frame`` is the frame whose bond currents are used for the (expensive) B-field
+    raster when the scene is built. `_update_scene` recomputes the raster only when another
+    frame is requested, so a single frame costs one Biot-Savart evaluation, not two.
+    """
     # Unpack config fields into local names so the existing body code is unchanged.
     density_cmap = config.density_cmap
     density_vmin = config.density_vmin
@@ -727,7 +734,7 @@ def _create_scene(
 
     bfield_image = None
     if show_bfield_underlay:
-        currents0 = np.asarray(bond_currents[0], dtype=float)
+        currents0 = np.asarray(bond_currents[initial_frame], dtype=float)
         _, _, b_z, bfield_extent = _build_bfield_plane(
             geometry,
             currents0,
@@ -1183,7 +1190,7 @@ def _create_scene(
         )
         labels.append(config.legend_bond_current_label)
     if config.legend_show_site_occupation:
-        occ_color = cm.get_cmap(density_cmap)(0.6)
+        occ_color = plt.get_cmap(density_cmap)(0.6)
         handles.append(
             mlines.Line2D(
                 [],
@@ -1213,7 +1220,7 @@ def _create_scene(
             )
             labels.append(config.legend_oam_label)
         else:
-            oam_color = cm.get_cmap(oam_cmap)(0.75)
+            oam_color = plt.get_cmap(oam_cmap)(0.75)
             handles.append(
                 mlines.Line2D(
                     [],
@@ -1411,6 +1418,8 @@ def _create_scene(
         "field_label_artist": field_label_artist,
         "bfield_image": bfield_image,
         "bfield_geometry": geometry,
+        # frame whose B-field raster is currently displayed (None: no raster)
+        "bfield_frame": initial_frame if bfield_image is not None else None,
         "colorbar_specs": colorbar_specs,
         "config": config,
     }
@@ -1569,7 +1578,11 @@ def _update_scene(ctx: dict[str, Any], frame: int) -> tuple[plt.Artist, ...]:
         if field_label_artist is not None:
             artists.append(field_label_artist)
 
-    if bfield_image is not None and bfield_geometry is not None:
+    if (
+        bfield_image is not None
+        and bfield_geometry is not None
+        and ctx.get("bfield_frame") != frame
+    ):
         currents = np.asarray(bond_currents[frame], dtype=float)
         _, _, b_z, _ = _build_bfield_plane(
             bfield_geometry,
@@ -1583,6 +1596,8 @@ def _update_scene(ctx: dict[str, Any], frame: int) -> tuple[plt.Artist, ...]:
             block_size=config.bfield_block_size,
         )
         bfield_image.set_data(b_z)
+        ctx["bfield_frame"] = frame
+    if bfield_image is not None:
         artists.append(bfield_image)
 
     # Title text
@@ -1732,14 +1747,15 @@ def show_simulation_frame(
         The matplotlib `Figure` and `Axes` objects.
     """
     config = _resolve_config(config, kwargs, stacklevel=2)
+    n_frames = int(np.shape(lattice_frame_obs.values["densities"])[0])
+    frame_clamped = int(np.clip(frame, 0, n_frames - 1))
     fig, ax, ctx = _create_scene(
         lattice_frame_obs=lattice_frame_obs,
         config=config,
         vort_source_obs=vort_source_obs,
         vort_flow_obs=vort_flow_obs,
+        initial_frame=frame_clamped,
     )
-
-    frame_clamped = int(np.clip(frame, 0, ctx["F"] - 1))
     _update_scene(ctx, frame_clamped)
 
     if show:
