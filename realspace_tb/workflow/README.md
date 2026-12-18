@@ -133,3 +133,52 @@ Every key can be swept, e.g. `"magnetic_field.B_final" = [4.25e-5, -4.25e-5]`. T
 state uses B(0). A changing B induces the electric field E = -dB/dt (x - x0) e_y (armchair; zigzag:
 x <-> y), which vanishes at the gauge origin, so `gauge_origin` is a physical choice here; keep
 `"center"`. See `examples/magnetic_ramp.toml`. Other profiles: `orb.CustomMagneticField` in Python.
+
+## Rendering frames in parallel (`render`, `render-slurm`)
+
+`orbitronics_2d.show_simulation_frame` draws one time step (densities, bond currents, vorticity,
+vorticity flow and sources, induced B field). The `render` command does this for many frames and
+many plot settings at once, from the stored results, in parallel, and writes one file per frame
+(PDF, SVG, PNG, ...). Everything is set in a render configuration; see
+`examples/render/frames_light_pulse.toml`.
+
+```bash
+python -m realspace_tb.workflow render frames.toml --list                # jobs, frames, file names
+python -m realspace_tb.workflow render frames.toml --workers 8           # locally, 8 processes
+python -m realspace_tb.workflow render-slurm frames.toml --account hpc-prf-metdyn \
+       --tasks 8 --cpus 16 --mem 32G --time 04:00:00 --env cluster_env.sh --submit
+```
+
+* **Datasets** (`[datasets.<label>]`): a results folder and how its runs are combined. Each term is
+  the mean over the runs that match `select` (normally all k_shifts of one parameter set) times
+  `weight`; terms are added. So `weight = 0.5` / `-0.5` for ellipticity +1 / -1 gives the
+  helicity-odd part. A term that would average over runs differing in anything but `method.k_shift`
+  is refused. `scale` multiplies an array (number or expression in `a_nn`, `plaquette_area`, `pi`),
+  `subtract_equilibrium` subtracts the stored equilibrium value.
+* **Roles** (`[data]`): which stored arrays are drawn: `densities`, `currents`, `current_vorts`
+  (default: the `lattice_frame` arrays; `site_density`, `bond_current`, `vorticity` are used if there
+  is no `lattice_frame`), `vort_flow` (e.g. `vort_flux`), `vort_source`. `""` switches an overlay off.
+* **Frames** (`[frames]`): `index = [...]`, `times = [...]` (nearest), or `t_min`, `t_max`, `every`.
+  Frames live on the *common time grid* of the used arrays: lattice_frame every 5 steps and vort_flux
+  every 10 steps give a frame every 10 steps (the `[::2]` of the notebooks, done automatically).
+* **Plot settings** (`[plot]`): any `PlotConfig` field, checked for name and type; `"auto"` = `None`.
+  `frame_texts` / `electric_field_vectors` are per-frame and come from `figure.title` (a format string
+  with `time`, `time_fs`, `frame`, ...) and `figure.efield_arrow` (E(t) of the run's `[[fields]]`).
+* **Sweep** (`[sweep.product]`, `[sweep.zip]`): any `data.*`, `plot.*`, `figure.*`, `frames.*` entry.
+  Every combination is a job; every job renders all its frames. Swept values are available in
+  `figure.filename`.
+* **Scales.** Unset `current_max`, `oam_vmax`, `vorticity_flow_max`, `vorticity_source_max` are taken
+  from the whole time series of the job, as `show_simulation_frame` does, so all frames of a job share
+  them. `[scales] shared = true` makes them common to all jobs (e.g. +1 and -1 on one scale). The
+  B-field colour limits must be given (`bfield_vmin`, `bfield_vmax`) for a consistent series.
+* **Parallelism.** The items (job x frame) are split into contiguous chunks, one per Slurm array task;
+  each task runs `--workers` processes (default `$SLURM_CPUS_PER_TASK`). Every worker starts clean
+  (`forkserver` on Linux) and loads the datasets it needs once. Existing files are skipped, so a timed-out
+  array is simply submitted again; `--overwrite` redoes them. `render_manifest.json` in the output
+  folder lists every file with its job settings and the runs used.
+* **Cost.** The B-field raster dominates: 1000 x 1000 pixels with `bfield_n_images = 4` took about
+  2 min per frame for the 33 x 4 armchair cell on one core (300 x 300: about 11 s). Memory: about
+  0.3 GB per worker plus the loaded arrays.
+* **In a notebook:** `render.preview(cfg, job=0, time_=788.0)` draws one frame exactly as the renderer
+  does; `lf, src, flow, pc = render.frame_objects(cfg, job=0)` gives the objects for
+  `orb.show_simulation_frame(lf, frame=..., vort_source_obs=src, vort_flow_obs=flow, config=pc)`.

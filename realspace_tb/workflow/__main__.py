@@ -8,6 +8,9 @@ Command line:  python -m realspace_tb.workflow <command> CONFIG [options]
     convergence RESULTS_DIR [...]      spread over k_shift and change with n_k per observable
     slurm  CONFIG --account A [...]    write a Slurm array script for the sweep (and submit it);
                                        --mem auto / --time auto use the estimate
+    render RENDER_CONFIG [...]         figures of single frames (show_simulation_frame) from stored
+                                       results, swept over frames / data / PlotConfig, in parallel
+    render-slurm RENDER_CONFIG --account A [...]   the same as a Slurm array (frames split over tasks)
 """
 
 from __future__ import annotations
@@ -255,6 +258,9 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--script", default=None, help="output file (default: <name>.slurm)")
     sp.add_argument("--submit", action="store_true", help="submit the runs that are not done yet")
     sp.set_defaults(func=cmd_slurm)
+
+    from .render import add_commands as add_render_commands
+    add_render_commands(sub)
 
     args = p.parse_args(argv)
     args.func(args)
